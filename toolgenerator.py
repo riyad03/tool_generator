@@ -5,81 +5,117 @@ from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_core.messages import BaseMessage, HumanMessage
 from dotenv import load_dotenv
 from pathlib import Path
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import WebBaseLoader
-from langchain_community.vectorstores import FAISS
-import os
+from mcpclient.mcp_client import get_mcp_client
 import yaml
+from langsmith import traceable
+import os
+import asyncio
 
 load_dotenv()
-
-llm=ChatOpenAI(model="gpt-4o-mini",temperature=0)
-loader=WebBaseLoader("https://www.anthropic.com/engineering/writing-tools-for-agents")
-docs = loader.load()
+llm = ChatOpenAI(
+    model=os.getenv("_MODEL_NAME", "claude-sonnet-4-6"),
+    base_url=os.getenv("OPENAI_BASE_URL", "https://llm.ai.syntax-rnd.com/"),
+    api_key=os.getenv("OPENAI_API_KEY"),
+    temperature=0,
+    max_tokens=4096
+)
 
 class AgentState(TypedDict):
     messages: List[BaseMessage]
-    generated_tool: str 
+    generated_tool: str
+    context: str
+    doc_url: str
+    image_url: str
+    doc_url_array: List[str]
+    image_url_array: List[str]
 
-def load_prompt(name:str):
-    path=Path(f"prompts/{name}.yaml")
-    data=yaml.safe_load(path.read_text())
+
+def load_prompt(name: str):
+    path = Path(f"prompts/{name}.yaml")
+    data = yaml.safe_load(path.read_text())
     return data
 
-def generated_tool(state: AgentState) -> AgentState:
-    prompt_data= load_prompt("tool_generator")
-
-    system_prompt=prompt_data["system_prompt"]
+@traceable(name="tool_generator")
+async def generated_tool(state: AgentState) -> AgentState:
+    prompt_data = load_prompt("tool_generator")
+    system_prompt = prompt_data["system_prompt"]
     
-
-    message=[{"role":"system","content":system_prompt}]+ state["messages"]
-
-    response=llm.invoke(message)
+    context = state.get("context", "")
+    full_prompt = f"{system_prompt}\n\nReference documentation to use:\n{context}"
+    
+    messages = [{"role": "system", "content": full_prompt}] + state["messages"]
+    response = llm.invoke(messages)
 
     return {
-        "messages": state["messages"]+[response],
-        "generated_tool":response.content
+        "messages": state["messages"] + [response],
+        "generated_tool": response.content,
+        "context": context
     }
 
 
+async def retriever_docs(state: AgentState) -> AgentState:
+    doc_url = state["doc_url"]
+    print(f"Doc URL found: {doc_url}")
+    context = ""
+    target_url = doc_url if doc_url else "https://beautiful-soup-4.readthedocs.io/en/latest/"
 
-splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
-    model_name="gpt-4o-mini",
-    chunk_size=500,
-    chunk_overlap=50
-)
-docs=splitter.split_documents(docs)
+    async def _fetch():
+        client = get_mcp_client()
+        tools = await client.get_tools()
+        fetch_tool = next((t for t in tools if "fetch" in t.name.lower()), None)
+        if fetch_tool:
+            result = await fetch_tool.ainvoke({"url": target_url})
+            return result if isinstance(result, str) else str(result)
+        return ""
 
-embeddings= OpenAIEmbeddings()
+    try:
+        context = (await asyncio.wait_for(_fetch(), timeout=15))[:4000]
+    except asyncio.TimeoutError:
+        print(f"MCP fetch timed out")
+    except Exception as e:
+        print(f"MCP fetch failed: {type(e).__name__}: {e}")
 
-vectorstore= FAISS.from_documents(docs,embeddings)
+    return {**state, "context": context}
 
-retriever = vectorstore.as_retriever()
 
-def retriever_docs(state:AgentState)-> AgentState:
-    query=state["messages"][-1].content
-    docs=retriever.get_relevant_documents(query)
-    context="\n\n".join(d.page_content for d in docs)
+graph = StateGraph(AgentState)
+graph.add_node("retriever_docs", retriever_docs)
+graph.add_node("generated_tool", generated_tool)
+
+graph.add_edge(START, "retriever_docs")
+graph.add_edge("retriever_docs", "generated_tool")
+graph.add_edge("generated_tool", END)
+
+app = graph.compile()
+
+async def call_agent(msg: str, doc_url: str, image_url: str = None, doc_url_array: List[str] = None, image_url_array: List[str] = None):
+    # System prompt
+    prompt_data = load_prompt("tool_generator")
+    system_prompt = prompt_data["system_prompt"]
     
-    return {**state, "context":context}
+    # Prepare content for HumanMessage
+    content = [{"type": "text", "text": msg}]
+    
+    # Add single image if provided
+    if image_url:
+        content.append({"type": "image_url", "image_url": {"url": image_url}})
+    
+    # Add image array if provided
+    if image_url_array:
+        for url in image_url_array:
+            content.append({"type": "image_url", "image_url": {"url": url}})
+            
+    human_msg = HumanMessage(content=content)
 
-
-graph=StateGraph(AgentState)
-
-graph.add_node("generated_tool",generated_tool)
-
-graph.add_edge(START, "generated_tool")
-graph.add_edge("generated_tool",END)
-
-app=graph.compile()
-
-initial_state={
-    "messages":[
-        HumanMessage(content="Create a tool would call chatgpt API")
-    ],
-    "generate_tool":""
-}
-
-result=app.invoke(initial_state)
-
-print(result["generated_tool"])
+    print("This is the prompt you wanted to check: ", human_msg)
+    initial_state = {
+        "messages": [human_msg],
+        "generated_tool": "",
+        "context": "",
+        "doc_url": doc_url,
+        "image_url": image_url or "",
+        "doc_url_array": doc_url_array or [],
+        "image_url_array": image_url_array or []
+    }
+    result = await app.ainvoke(initial_state) 
+    return result
